@@ -10,7 +10,7 @@ extension OpenWearablesHealthSDK {
         for q in activeObserverQueries { healthStore.stop(q) }
         activeObserverQueries.removeAll()
 
-        let observableTypes = getQueryableTypes()
+        let observableTypes = self.observableTypes()
 
         for type in observableTypes {
             let observer = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, completionHandler, error in
@@ -25,21 +25,58 @@ extension OpenWearablesHealthSDK {
                     return
                 }
 
-                self.triggerCombinedSync()
+                self.triggerCombinedSync(changedType: OpenWearablesHealthSDK.changedTypeToSync(forWakeOf: type))
                 completionHandler()
             }
             healthStore.execute(observer)
             activeObserverQueries.append(observer)
-            healthStore.enableBackgroundDelivery(for: type, frequency: .immediate) { _, _ in }
+            healthStore.enableBackgroundDelivery(
+                for: type,
+                frequency: OpenWearablesHealthSDK.backgroundDeliveryFrequency(for: type)
+            ) { _, _ in }
         }
         logMessage("Background observers registered for \(observableTypes.count) types")
+    }
+
+    /// How often HealthKit may wake the app for new samples of `type`.
+    ///
+    /// Workouts and sleep arrive a few times a day and are what a user expects to see
+    /// right after they end, so they wake the app at once, and such a wake syncs every
+    /// type, so the samples recorded during them arrive with them. Every other type (heart rate,
+    /// energy, distance, HRV and the rest a watch writes all day) waits up to an hour:
+    /// with `.immediate` they woke the app hundreds of times a day. iOS already caps some
+    /// types, such as step count, at hourly whatever is asked for. A foreground open and
+    /// `BGAppRefreshTask` still sync every type.
+    internal static func backgroundDeliveryFrequency(for type: HKSampleType) -> HKUpdateFrequency {
+        if type is HKWorkoutType { return .immediate }
+        if type.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue { return .immediate }
+        return .hourly
+    }
+
+    /// The type an observer wake for `type` syncs, or `nil` for every type.
+    ///
+    /// A night or a workout that just ended comes with the heart rate, HRV and other samples
+    /// recorded during it, which wait for their own hourly wake. The backend reads them as
+    /// soon as it sees the sleep or the workout (morning scores, stress), so a wake for an
+    /// `.immediate` type syncs every type. An hourly wake syncs only its own type.
+    internal static func changedTypeToSync(forWakeOf type: HKSampleType) -> HKSampleType? {
+        backgroundDeliveryFrequency(for: type) == .immediate ? nil : type
+    }
+
+    /// Queryable types eligible for `HKObserverQuery` and `enableBackgroundDelivery`.
+    ///
+    /// HealthKit rejects `HKCorrelationType` (such as `food`) in background delivery;
+    /// meals are observed via their constituent dietary quantity types instead, and
+    /// `typesForRun` pulls `food` into any incremental dietary wake.
+    internal func observableTypes() -> [HKSampleType] {
+        getQueryableTypes().filter { !($0 is HKCorrelationType) }
     }
 
     internal func stopBackgroundDelivery() {
         for q in activeObserverQueries { healthStore.stop(q) }
         activeObserverQueries.removeAll()
         
-        let observableTypes = getQueryableTypes()
+        let observableTypes = self.observableTypes()
         
         for t in observableTypes {
             healthStore.disableBackgroundDelivery(for: t) { _, _ in }
@@ -87,6 +124,7 @@ extension OpenWearablesHealthSDK {
         scheduleAppRefresh()
         runBackgroundSync(
             label: "BGAppRefresh",
+            trigger: .appRefresh,
             retryOutbox: false,
             setExpirationHandler: { task.expirationHandler = $0 },
             complete: { task.setTaskCompleted(success: $0) }
@@ -98,6 +136,7 @@ extension OpenWearablesHealthSDK {
         scheduleProcessing()
         runBackgroundSync(
             label: "BGProcessing",
+            trigger: .processing,
             retryOutbox: true,
             setExpirationHandler: { task.expirationHandler = $0 },
             complete: { task.setTaskCompleted(success: $0) }
@@ -115,6 +154,7 @@ extension OpenWearablesHealthSDK {
     /// exactly once, from the run or from the expiration handler.
     internal func runBackgroundSync(
         label: String,
+        trigger: SyncTrigger,
         retryOutbox: Bool,
         setExpirationHandler: (@escaping () -> Void) -> Void,
         complete: @escaping (Bool) -> Void
@@ -127,7 +167,7 @@ extension OpenWearablesHealthSDK {
         }
 
         if retryOutbox { retryOutboxIfPossible() }
-        collectAllData(fullExport: false, isBackground: true) {
+        collectAllData(fullExport: false, isBackground: true, trigger: trigger) {
             completion.finish(success: true)
         }
     }

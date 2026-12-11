@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import UIKit
 import HealthKit
@@ -41,7 +42,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// Shared singleton instance.
     public static let shared = OpenWearablesHealthSDK()
     
-    internal static let sdkVersion = "0.15.0"
+    /// Sent as the payload's `sdkVersion`. Open Wearables reads percentages as a 0-1 fraction
+    /// from any iOS SDK older than 0.17.0 and multiplies them by 100, so this stays at 0.17.0 or
+    /// higher while the SDK sends them on a 0-100 scale.
+    internal static let sdkVersion = "0.17.0"
     
     // MARK: - Public Callbacks
     
@@ -135,7 +139,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         method: String = "POST",
         credential: String?,
         requestId: String,
-        outboxItemId: String? = nil
+        outboxItemId: String? = nil,
+        syncContext: SyncRequestContext? = nil
     ) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -146,6 +151,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         request.setValue(requestId, forHTTPHeaderField: "X-Request-Id")
         if let outboxItemId = outboxItemId {
             request.setValue(outboxItemId, forHTTPHeaderField: "X-Open-Wearables-Outbox-Item")
+        }
+        if let syncContext = syncContext {
+            request.setValue(syncContext.appState, forHTTPHeaderField: "X-Open-Wearables-App-State")
+            request.setValue(syncContext.trigger.rawValue, forHTTPHeaderField: "X-Open-Wearables-Sync-Trigger")
         }
         if let credential = credential {
             applyAuth(to: &request, credential: credential)
@@ -161,9 +170,18 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     internal var backgroundChunkSize: Int = 100
     internal var recordsPerChunk: Int = 2000
     
-    // Debouncing
+    // Debouncing. The work item and the pending types are only touched on `syncDebounceQueue`.
     private var pendingSyncWorkItem: DispatchWorkItem?
     private let syncDebounceQueue = DispatchQueue(label: "health_sync_debounce")
+    /// Types whose observers fired since the last observer sync started.
+    private var pendingChangedTypes: Set<String> = []
+    /// A trigger that named no type asked for every type.
+    private var pendingSyncOfAllTypes = false
+    internal static let observerSyncDebounce: TimeInterval = 2.0
+    /// How long an observer sync that found the slot taken waits before it looks again,
+    /// and how many times it looks: about as long as the observer's background time.
+    internal static let observerSyncRetryDelay: TimeInterval = 5.0
+    internal static let observerSyncMaxRetries = 6
     /// Keeps an observer-driven sync running in the background. Ended by the run that
     /// owns the sync slot when it unwinds, never by a trigger that found the slot taken.
     private var observerBgTask: UIBackgroundTaskIdentifier = .invalid
@@ -250,7 +268,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     private var foregroundObserver: NSObjectProtocol?
 
     // Per-user state (anchors)
-    internal let defaults = UserDefaults(suiteName: "com.openwearables.healthsdk.state") ?? .standard
+    internal let defaults = OpenWearablesHealthSDK.stateDefaults
+    private static let stateDefaults = UserDefaults(suiteName: "com.openwearables.healthsdk.state") ?? .standard
+
+    /// The zones this phone has been in; gives a sample without a stored zone its offset.
+    /// Kept across sign-out: it describes the device, not the user.
+    internal var zoneLog = ZoneLog(defaults: OpenWearablesHealthSDK.stateDefaults)
+    private var timeZoneObserver: NSObjectProtocol?
 
     /// Overrides the root the SDK keeps its on-disk state under. Production leaves this
     /// nil and resolves to Application Support; tests point it at a temporary directory
@@ -353,6 +377,15 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         fgCfg.timeoutIntervalForResource = 600
         fgCfg.waitsForConnectivity = false
         self.foregroundSession = URLSession(configuration: fgCfg, delegate: nil, delegateQueue: OperationQueue.main)
+
+        // Note the phone's zone now and whenever it changes while the app is alive, so a
+        // sample recorded before a trip is not sent with the zone of the arrival.
+        zoneLog.record(.autoupdatingCurrent, at: Date())
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.zoneLog.record(.autoupdatingCurrent, at: Date())
+        }
 
         if #available(iOS 13.0, *) {
             BGTaskScheduler.shared.register(forTaskWithIdentifier: refreshTaskId, using: nil) { [weak self] task in
@@ -636,7 +669,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// keeps that export in full-export mode and resumes it instead. Concurrent
     /// calls are coalesced by the existing single-flight sync guard.
     public func syncNow(completion: @escaping () -> Void) {
-        syncAll(fullExport: false, completion: completion)
+        syncAll(fullExport: false, trigger: .syncNow, completion: completion)
     }
 
     /// Whether sync is currently active.
@@ -656,7 +689,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        syncAll(fullExport: false) {
+        syncAll(fullExport: false, trigger: .resume) {
             completion(true)
         }
     }
@@ -670,7 +703,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         if OpenWearablesHealthSdkKeychain.isSyncActive() && self.hasAuth {
             logMessage("Triggering full export after reset...")
-            self.syncAll(fullExport: true) {
+            self.syncAll(fullExport: true, trigger: .reset) {
                 self.logMessage("Full export after reset completed")
             }
         }
@@ -747,9 +780,15 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             ) { [weak self] _, samples, error in
                 if let error = error {
                     self?.logMessage("syncRecentWindow: \(self?.shortTypeName(type.identifier) ?? type.identifier) error: \(error.localizedDescription)")
-                    collectLock.lock()
-                    queryFailed = true
-                    collectLock.unlock()
+                    // A type HealthKit cannot read contributes nothing, as it does to the
+                    // export, instead of failing the replay of every other type on every
+                    // app open. Any other failure fails the replay, so the host keeps its
+                    // window and replays it.
+                    if self?.readFailure(of: error) != .unreadable {
+                        collectLock.lock()
+                        queryFailed = true
+                        collectLock.unlock()
+                    }
                 }
                 if let samples = samples, !samples.isEmpty {
                     collectLock.lock()
@@ -777,26 +816,80 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 completion(true)
                 return
             }
-            let chunks = stride(from: 0, to: collected.count, by: self.recordsPerChunk).map {
-                Array(collected[$0..<min($0 + self.recordsPerChunk, collected.count)])
-            }
-            self.uploadRecentWindowChunks(
-                chunks,
-                index: 0,
+            self.uploadRecentWindow(
+                collected,
                 endpoint: endpoint,
                 credential: credential,
                 generation: generation
             ) { ok in
                 self.finishSync(generation: generation)
-                self.logMessage("syncRecentWindow: processed \(collected.count) samples in \(chunks.count) chunk(s) (ok=\(ok))")
+                self.logMessage("syncRecentWindow: processed \(collected.count) samples (ok=\(ok))")
                 completion(ok)
             }
         }
     }
 
+    /// Uploads the samples `syncRecentWindow` re-read, with the foods HealthKit holds around
+    /// their loose dietary samples.
+    internal func uploadRecentWindow(
+        _ samples: [HKSample],
+        endpoint: URL,
+        credential: String,
+        generation: Int,
+        completion: @escaping (Bool) -> Void
+    ) {
+        fetchFoodParents(forLooseDietaryIn: samples) { [weak self] foodsAround in
+            guard let self = self else { completion(false); return }
+            self.uploadRecentWindow(
+                samples,
+                foodsAround: foodsAround,
+                endpoint: endpoint,
+                credential: credential,
+                generation: generation,
+                completion: completion
+            )
+        }
+    }
+
+    /// Uploads `samples`, `recordsPerChunk` at a time, so that every nutrient goes out once,
+    /// under its food when it has one, as in a sync round.
+    ///
+    /// A food can start before the window while a nutrient of it is inside. No later round
+    /// re-sends a window, so that food goes out with the window instead of the nutrient being
+    /// left to it. Chunks are cut by count, so a food and its nutrients can land in different
+    /// chunks: every chunk is built knowing the children of every food in the upload.
+    internal func uploadRecentWindow(
+        _ samples: [HKSample],
+        foodsAround: [HKCorrelation],
+        endpoint: URL,
+        credential: String,
+        generation: Int,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let inWindow = Set(samples.map { $0.uuid })
+        let foodsStartingOutside = foodsAround.filter { food in
+            !inWindow.contains(food.uuid) && food.objects.contains { inWindow.contains($0.uuid) }
+        }
+        let upload = samples + foodsStartingOutside
+        let knownFoodChildIds = _foodChildIds(in: upload)
+        let chunks = stride(from: 0, to: upload.count, by: recordsPerChunk).map {
+            Array(upload[$0..<min($0 + recordsPerChunk, upload.count)])
+        }
+        uploadRecentWindowChunks(
+            chunks,
+            index: 0,
+            knownFoodChildIds: knownFoodChildIds,
+            endpoint: endpoint,
+            credential: credential,
+            generation: generation,
+            completion: completion
+        )
+    }
+
     private func uploadRecentWindowChunks(
         _ chunks: [[HKSample]],
         index: Int,
+        knownFoodChildIds: Set<UUID>,
         endpoint: URL,
         credential: String,
         generation: Int,
@@ -810,11 +903,16 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             completion(true)
             return
         }
+        let syncContext = SyncRequestContext(
+            inBackground: backgroundTimeRemainingIfInBackground() != nil,
+            trigger: .recentWindow
+        )
         uploadCombinedPayload(
-            payload: buildCombinedPayload(samples: chunks[index]),
+            payload: buildCombinedPayload(samples: chunks[index], knownFoodChildIds: knownFoodChildIds),
             endpoint: endpoint,
             credential: credential,
-            generation: generation
+            generation: generation,
+            syncContext: syncContext
         ) { [weak self] success in
             guard let self = self, success else {
                 completion(false)
@@ -823,6 +921,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             self.uploadRecentWindowChunks(
                 chunks,
                 index: index + 1,
+                knownFoodChildIds: knownFoodChildIds,
                 endpoint: endpoint,
                 credential: credential,
                 generation: generation,
@@ -865,7 +964,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let fullDone = defaults.bool(forKey: fullDoneKey())
         if hasResumableSyncSession() || !fullDone {
             logMessage("Found interrupted sync, will resume...")
-            syncAll(fullExport: false) {
+            syncAll(fullExport: false, trigger: .restore) {
                 self.logMessage("Resumed sync completed")
             }
         }
@@ -881,7 +980,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        let readTypes = Set(getQueryableTypes())
+        let readTypes = Set(typesForAuthorization())
         logMessage("Requesting read-only auth for \(readTypes.count) types")
         
         healthStore.requestAuthorization(toShare: nil, read: readTypes) { ok, _ in
@@ -894,42 +993,113 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     }
     
     internal func getQueryableTypes() -> [HKSampleType] {
+        queryableTypes(of: trackedTypes)
+    }
+
+    /// `getQueryableTypes()` for any set of tracked types (Rhise fork, for
+    /// `typesForAuthorization(of:)`).
+    internal func queryableTypes(of tracked: [HKSampleType]) -> [HKSampleType] {
+        // Blood pressure is synced from the systolic and diastolic samples.
+        // Food stays here: the correlation is queried for the parent meal, but
+        // HealthKit refuses it in requestAuthorization (see typesForAuthorization).
+        // Workout routes ride on the workout (`fetchWorkoutRoutes`), never as records.
         let disallowedIdentifiers: Set<String> = [
-            HKCorrelationTypeIdentifier.bloodPressure.rawValue
+            HKCorrelationTypeIdentifier.bloodPressure.rawValue,
+            HKSeriesType.workoutRoute().identifier
         ]
         
-        return trackedTypes.filter { type in
+        return tracked.filter { type in
             !disallowedIdentifiers.contains(type.identifier)
         }
     }
 
+    /// Types safe to pass to `HKHealthStore.requestAuthorization`.
+    ///
+    /// `HKCorrelationTypeIdentifierFood` (and blood pressure, already dropped by
+    /// `getQueryableTypes`) cannot be authorized directly. HealthKit throws
+    /// `NSInvalidArgumentException` if they are in the read set. Read access to a
+    /// food correlation comes from the dietary quantity types it contains.
+    /// The workout route type is not queried on its own but still needs read access.
+    internal func typesForAuthorization() -> [HKSampleType] {
+        typesForAuthorization(of: trackedTypes)
+    }
+
+    /// `typesForAuthorization()` for any set of tracked types, without tracking them (Rhise
+    /// fork). The React Native bridge's authorization probe asks HealthKit about this set, so
+    /// it asks about exactly what `requestAuthorization(types:)` requests for the same types.
+    internal func typesForAuthorization(of tracked: [HKSampleType]) -> [HKSampleType] {
+        queryableTypes(of: tracked).filter { type in
+            type.identifier != HKCorrelationTypeIdentifier.food.rawValue
+        } + tracked.filter { $0.identifier == HKSeriesType.workoutRoute().identifier }
+    }
+
     // MARK: - Internal: Sync
     
-    internal func syncAll(fullExport: Bool, completion: @escaping () -> Void) {
+    /// `onlyTypes` limits an incremental run to those type identifiers. It is ignored, and
+    /// every type is synced, while a full export is unfinished or a session is left to resume.
+    internal func syncAll(
+        fullExport: Bool,
+        trigger: SyncTrigger,
+        onlyTypes: Set<String>? = nil,
+        completion: @escaping () -> Void
+    ) {
         guard !trackedTypes.isEmpty else { completion(); return }
-        
+
         guard self.hasAuth else {
             self.logMessage("No auth credential for sync")
             completion()
             return
         }
-        self.collectAllData(fullExport: fullExport, completion: completion)
+        self.collectAllData(
+            fullExport: fullExport,
+            isBackground: false,
+            trigger: trigger,
+            onlyTypes: onlyTypes,
+            completion: completion
+        )
     }
     
-    internal func triggerCombinedSync() {
+    /// Schedules an observer sync of the types whose observers fired. Triggers within
+    /// `observerSyncDebounce` of each other share one run; `changedType == nil` asks for
+    /// every type.
+    internal func triggerCombinedSync(changedType: HKSampleType? = nil) {
         if isInitialSyncInProgress {
             logMessage("Skipping - initial sync in progress")
             return
         }
         
         beginObserverBgTaskIfNeeded()
+        setObserverSyncPending(true)
         
+        syncDebounceQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let changedType = changedType {
+                self.pendingChangedTypes.insert(changedType.identifier)
+            } else {
+                self.pendingSyncOfAllTypes = true
+            }
+            self.scheduleObserverSync(after: OpenWearablesHealthSDK.observerSyncDebounce, retriesLeft: OpenWearablesHealthSDK.observerSyncMaxRetries)
+        }
+    }
+
+    /// Runs on `syncDebounceQueue`. A run already in the slot may have read the changed
+    /// types before their new samples arrived, so instead of being dropped the observer
+    /// sync looks again a few times; after that the changed types wait for the next
+    /// trigger, foreground sync or background task, which sync every type.
+    private func scheduleObserverSync(after delay: TimeInterval, retriesLeft: Int) {
         pendingSyncWorkItem?.cancel()
         
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            if self.isSyncInProgress && retriesLeft > 0 {
+                self.scheduleObserverSync(after: OpenWearablesHealthSDK.observerSyncRetryDelay, retriesLeft: retriesLeft - 1)
+                return
+            }
+            let onlyTypes: Set<String>? = self.pendingSyncOfAllTypes ? nil : self.pendingChangedTypes
+            self.pendingChangedTypes.removeAll()
+            self.pendingSyncOfAllTypes = false
             self.setObserverSyncPending(false)
-            self.syncAll(fullExport: false) {
+            self.syncAll(fullExport: false, trigger: .healthKitObserver, onlyTypes: onlyTypes) {
                 // A trigger that found another run in the slot leaves the assertion to
                 // that run, which ends it from `finishSync` when it unwinds.
                 self.endObserverBgTaskIfIdle()
@@ -937,14 +1107,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         pendingSyncWorkItem = workItem
-        setObserverSyncPending(true)
-        syncDebounceQueue.asyncAfter(deadline: .now() + 2.0, execute: workItem)
+        syncDebounceQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
     
-    internal func collectAllData(fullExport: Bool, completion: @escaping () -> Void) {
-        collectAllData(fullExport: fullExport, isBackground: false, completion: completion)
-    }
-
     private func beginObserverBgTaskIfNeeded() {
         observerBgTaskLock.lock()
         defer { observerBgTaskLock.unlock() }
@@ -990,8 +1155,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         defer { observerBgTaskLock.unlock() }
         return observerBgTask != .invalid
     }
-    
-    internal func collectAllData(fullExport: Bool, isBackground: Bool, completion: @escaping () -> Void) {
+    internal func collectAllData(
+        fullExport: Bool,
+        isBackground: Bool,
+        trigger: SyncTrigger,
+        onlyTypes: Set<String>? = nil,
+        completion: @escaping () -> Void
+    ) {
         guard let generation = beginSyncRun() else {
             logMessage("Sync in progress, skipping")
             completion()
@@ -1012,9 +1182,26 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        let queryableTypes = getQueryableTypes()
-        guard !queryableTypes.isEmpty else {
+        let allQueryableTypes = getQueryableTypes()
+        guard !allQueryableTypes.isEmpty else {
             logMessage("No queryable types")
+            finishSync(generation: generation)
+            completion()
+            return
+        }
+        
+        let existingState = loadSyncState()
+        let fullDone = defaults.bool(forKey: fullDoneKey())
+        
+        let queryableTypes = typesForRun(
+            allQueryableTypes,
+            onlyTypes: onlyTypes,
+            requestedFullExport: fullExport,
+            existingState: existingState,
+            initialExportDone: fullDone
+        )
+        guard !queryableTypes.isEmpty else {
+            logMessage("No changed type is tracked - nothing to sync")
             finishSync(generation: generation)
             completion()
             return
@@ -1022,9 +1209,6 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         let typeNames = queryableTypes.map { shortTypeName($0.identifier) }.joined(separator: ", ")
         logMessage("Types to sync (\(queryableTypes.count)): \(typeNames)")
-        
-        let existingState = loadSyncState()
-        let fullDone = defaults.bool(forKey: fullDoneKey())
 
         if let statusCode = existingState?.permanentFailureStatusCode {
             logMessage("Sync remains paused after permanent HTTP \(statusCode); clear or reset the sync session to retry")
@@ -1045,6 +1229,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             logMessage("Escalating to full export (initial export not completed yet)")
         }
         
+        var startsNewFullExport = false
         if let state = existingState, state.fullExport == effectiveFullExport {
             if state.hasProgress {
                 logMessage("Resuming sync (fullExport: \(effectiveFullExport), \(state.totalSentCount) already sent, \(state.completedTypes.count) types done)")
@@ -1058,6 +1243,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 logMessage("Starting streaming sync (fullExport: \(effectiveFullExport), \(queryableTypes.count) types)")
             }
             _ = startNewSyncState(fullExport: effectiveFullExport, types: queryableTypes)
+            // A new full export sends the history: learn first which zones it was recorded in.
+            startsNewFullExport = effectiveFullExport
         }
         
         let syncStartTime = Date()
@@ -1072,6 +1259,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 fullExport: effectiveFullExport,
                 endpoint: endpoint,
                 isBackground: isBackground,
+                trigger: trigger,
                 generation: generation
             ) { [weak self] allTypesCompleted in
                 guard let self = self else { return }
@@ -1101,6 +1289,25 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         }
         
+        if startsNewFullExport {
+            seedZoneHistory(types: queryableTypes) { [weak self] in
+                self?.startFullExportOrRoundRobin(
+                    fullExport: effectiveFullExport, types: queryableTypes, existingState: existingState, start: startRoundRobin
+                )
+            }
+        } else {
+            startFullExportOrRoundRobin(
+                fullExport: effectiveFullExport, types: queryableTypes, existingState: existingState, start: startRoundRobin
+            )
+        }
+    }
+
+    private func startFullExportOrRoundRobin(
+        fullExport effectiveFullExport: Bool,
+        types queryableTypes: [HKSampleType],
+        existingState: SyncState?,
+        start startRoundRobin: @escaping () -> Void
+    ) {
         if effectiveFullExport {
             let startDate = syncStartDate()
             let endDate = Date()
@@ -1119,6 +1326,35 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             startRoundRobin()
         }
     }
+    /// The types one run reads. A run limited to the types whose observers fired reads only
+    /// those, and only when it would start a fresh incremental session: an unfinished full
+    /// export or a session left to resume keeps every type, so finishing it never drops the
+    /// cursors of a type left out. Anchors are kept per type, so a type that is not read
+    /// keeps its place for the next run.
+    internal func typesForRun(
+        _ types: [HKSampleType],
+        onlyTypes: Set<String>?,
+        requestedFullExport: Bool,
+        existingState: SyncState?,
+        initialExportDone: Bool
+    ) -> [HKSampleType] {
+        guard let onlyTypes = onlyTypes else { return types }
+        guard existingState == nil else { return types }
+        guard !resolveFullExport(
+            requestedFullExport: requestedFullExport,
+            existingState: existingState,
+            initialExportDone: initialExportDone
+        ) else { return types }
+        var wanted = onlyTypes
+        // Food correlations are not observed directly by HealthKit, and `fetchFoodChildIds`
+        // leaves dietary children of a food correlation to the food query. Pull `food` into
+        // any dietary observer wake so the parent meal and its children upload together.
+        if wanted.contains(where: { $0.hasPrefix("HKQuantityTypeIdentifierDietary") }) {
+            wanted.insert(HKCorrelationTypeIdentifier.food.rawValue)
+        }
+        return types.filter { wanted.contains($0.identifier) }
+    }
+
     /// Resolve the requested mode without ever replacing an unfinished full
     /// export with an incremental session. Kept separate so the regression can
     /// be verified without requiring a live HealthKit store.
@@ -1146,10 +1382,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let generation: Int
         /// Whether the caller already knows it runs in the background (BG tasks do).
         let declaredBackground: Bool
-        
-        init(generation: Int, declaredBackground: Bool) {
+        /// What started this run; sent with every upload.
+        let trigger: SyncTrigger
+
+        init(generation: Int, declaredBackground: Bool, trigger: SyncTrigger) {
             self.generation = generation
             self.declaredBackground = declaredBackground
+            self.trigger = trigger
         }
     }
     
@@ -1169,10 +1408,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         fullExport: Bool,
         endpoint: URL,
         isBackground: Bool,
+        trigger: SyncTrigger,
         generation: Int,
         completion: @escaping (Bool) -> Void
     ) {
-        let rrState = RoundRobinState(generation: generation, declaredBackground: isBackground)
+        let rrState = RoundRobinState(generation: generation, declaredBackground: isBackground, trigger: trigger)
         
         let resumeInfo = getResumeCursors()
         rrState.completedTypes = resumeInfo.completedTypes
@@ -1309,57 +1549,278 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 return
             }
             
-            let payload = self.buildCombinedPayload(samples: allSamples)
-            
-            self.uploadCombinedPayload(
-                payload: payload, endpoint: endpoint, credential: freshCredential,
-                generation: rrState.generation
-            ) { [weak self] sendSuccess in
+            self.fetchFoodChildIds(forLooseDietaryIn: allSamples) { [weak self] knownFoodChildIds in
                 guard let self = self else { completion(false); return }
-                if !sendSuccess { completion(false); return }
                 if self.isSyncCancelled(generation: rrState.generation) {
                     completion(false)
                     return
                 }
-                
-                // Phase 3: Update progress for all types that had data
-                for result in withData {
-                    if fullExport {
-                        self.updateTypeProgress(
-                            typeIdentifier: result.type.identifier, sentInChunk: result.count,
-                            isComplete: false, anchorData: nil, olderThan: result.nextOlderThan
-                        )
-                    } else {
-                        self.updateTypeProgress(
-                            typeIdentifier: result.type.identifier, sentInChunk: result.count,
-                            isComplete: result.isDone, anchorData: result.anchorData
-                        )
-                        if result.isDone {
-                            rrState.completedTypes.insert(result.type.identifier)
+
+                self.fetchWorkoutRoutes(for: allSamples) { [weak self] workoutRoutes in
+                    guard let self = self else { completion(false); return }
+                    if self.isSyncCancelled(generation: rrState.generation) {
+                        completion(false)
+                        return
+                    }
+
+                    let payload = self.buildCombinedPayload(
+                        samples: allSamples, knownFoodChildIds: knownFoodChildIds, workoutRoutes: workoutRoutes
+                    )
+                    // The actual app state, not `declaredBackground`: observer and resume
+                    // syncs are declared foreground but usually run while suspended.
+                    let syncContext = SyncRequestContext(
+                        inBackground: self.backgroundTimeRemainingIfInBackground() != nil,
+                        trigger: rrState.trigger
+                    )
+
+                    self.uploadCombinedPayload(
+                        payload: payload, endpoint: endpoint, credential: freshCredential,
+                        generation: rrState.generation, syncContext: syncContext
+                    ) { [weak self] sendSuccess in
+                        guard let self = self else { completion(false); return }
+                        if !sendSuccess { completion(false); return }
+                        if self.isSyncCancelled(generation: rrState.generation) {
+                            completion(false)
+                            return
+                        }
+
+                        // Phase 3: Update progress for all types that had data
+                        for result in withData {
+                            if fullExport {
+                                self.updateTypeProgress(
+                                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
+                                    isComplete: false, anchorData: nil, olderThan: result.nextOlderThan
+                                )
+                            } else {
+                                self.updateTypeProgress(
+                                    typeIdentifier: result.type.identifier, sentInChunk: result.count,
+                                    isComplete: result.isDone, anchorData: result.anchorData
+                                )
+                                if result.isDone {
+                                    rrState.completedTypes.insert(result.type.identifier)
+                                }
+                            }
+                        }
+
+                        // Phase 4: For full export, capture anchors for done types
+                        let fullExportDone = withData.filter { $0.isDone }.map { $0.type } + doneTypesForAnchorCapture.filter { t in !withData.contains(where: { $0.type == t }) }
+                        if fullExport && !fullExportDone.isEmpty {
+                            self.captureAnchorsForDoneTypes(types: fullExportDone, index: 0, rrState: rrState) { captureOk in
+                                guard captureOk else { completion(false); return }
+                                self.processNextRound(
+                                    types: types, fullExport: fullExport, endpoint: endpoint,
+                                    rrState: rrState, completion: completion
+                                )
+                            }
+                        } else {
+                            self.processNextRound(
+                                types: types, fullExport: fullExport, endpoint: endpoint,
+                                rrState: rrState, completion: completion
+                            )
                         }
                     }
-                }
-                
-                // Phase 4: For full export, capture anchors for done types
-                let fullExportDone = withData.filter { $0.isDone }.map { $0.type } + doneTypesForAnchorCapture.filter { t in !withData.contains(where: { $0.type == t }) }
-                if fullExport && !fullExportDone.isEmpty {
-                    self.captureAnchorsForDoneTypes(types: fullExportDone, index: 0, rrState: rrState) { captureOk in
-                        guard captureOk else { completion(false); return }
-                        self.processNextRound(
-                            types: types, fullExport: fullExport, endpoint: endpoint,
-                            rrState: rrState, completion: completion
-                        )
-                    }
-                } else {
-                    self.processNextRound(
-                        types: types, fullExport: fullExport, endpoint: endpoint,
-                        rrState: rrState, completion: completion
-                    )
                 }
             }
         }
     }
-    
+
+    // MARK: - Food parents of loose dietary samples
+
+    /// Each type has its own cursor, so a dietary sample can come in a round where its
+    /// food correlation does not (the food query returned it in another round). Look up
+    /// the food correlations around such samples so the payload leaves them to the food
+    /// query instead of also sending them as loose samples with no `parentId`.
+    /// Returns an empty set when there is nothing to check or the lookup fails - the
+    /// samples then go out loose, as before.
+    private func fetchFoodChildIds(
+        forLooseDietaryIn samples: [HKSample],
+        completion: @escaping (Set<UUID>) -> Void
+    ) {
+        fetchFoodParents(forLooseDietaryIn: samples) { parents in
+            completion(Set(parents.flatMap { $0.objects.map { $0.uuid } }))
+        }
+    }
+
+    /// The food correlations HealthKit holds around the loose dietary samples in `samples`:
+    /// the lookup behind `fetchFoodChildIds`, which `uploadRecentWindow` (Rhise fork) needs
+    /// whole, to send a food that starts outside its window. Empty when there is nothing to
+    /// check or the lookup fails.
+    private func fetchFoodParents(
+        forLooseDietaryIn samples: [HKSample],
+        completion: @escaping ([HKCorrelation]) -> Void
+    ) {
+        // Without the food type tracked, nothing else would ever send these samples.
+        guard let foodType = HKObjectType.correlationType(forIdentifier: .food),
+              trackedTypes.contains(where: { $0.identifier == foodType.identifier }) else {
+            completion([])
+            return
+        }
+
+        let childIdsInRound = Set(samples
+            .compactMap { $0 as? HKCorrelation }
+            .filter { $0.correlationType.identifier == foodType.identifier }
+            .flatMap { $0.objects.map { $0.uuid } })
+        let looseDietary = samples
+            .compactMap { $0 as? HKQuantitySample }
+            .filter { $0.quantityType.identifier.hasPrefix("HKQuantityTypeIdentifierDietary") && !childIdsInRound.contains($0.uuid) }
+        guard let start = looseDietary.map({ $0.startDate }).min(),
+              let end = looseDietary.map({ $0.endDate }).max() else {
+            completion([])
+            return
+        }
+
+        // Children normally share the food's dates; the margin catches ones that don't.
+        let margin: TimeInterval = 24 * 60 * 60
+        let predicate = HKQuery.predicateForSamples(
+            withStart: start.addingTimeInterval(-margin), end: end.addingTimeInterval(margin), options: []
+        )
+        let query = HKCorrelationQuery(type: foodType, predicate: predicate, samplePredicates: nil) {
+            [weak self] _, correlations, error in
+            if let error = error {
+                self?.logMessage("food: parent lookup for \(looseDietary.count) dietary samples failed - \(error.localizedDescription)")
+                completion([])
+                return
+            }
+            completion(correlations ?? [])
+        }
+        healthStore.execute(query)
+    }
+
+    // MARK: - Workout routes
+
+    /// Upper bound for reading the routes of one round. A 1 h route is ~3600 locations
+    /// and normally reads well under a second; the cap keeps a slow HealthKit from
+    /// holding the round (and, in the background, the task assertion).
+    internal static let workoutRouteFetchBudget: TimeInterval = 10
+
+    /// Workouts per round while routes are read. The record chunk counts a workout as
+    /// one item, but with its route it is ~0.25 MB per hour of GPS, so a 2000-record
+    /// round of a full export carried 150+ routes (~65 MB) in one upload. Five keeps a
+    /// round at a few MB even for long hikes.
+    internal static let workoutsPerRoundWithRoutes = 5
+
+    internal var tracksWorkoutRoutes: Bool {
+        let routeIdentifier = HKSeriesType.workoutRoute().identifier
+        return trackedTypes.contains { $0.identifier == routeIdentifier }
+    }
+
+    /// Chunk limit for one type in a round: the shared per-type limit, lowered for
+    /// workouts while their routes are sent along.
+    internal func roundChunkLimit(for type: HKSampleType, perTypeLimit: Int) -> Int {
+        guard type.identifier == HKObjectType.workoutType().identifier, tracksWorkoutRoutes else {
+            return perTypeLimit
+        }
+        return min(perTypeLimit, Self.workoutsPerRoundWithRoutes)
+    }
+
+    /// Reads the `HKWorkoutRoute` locations of every workout in the round, keyed by
+    /// workout UUID. Only runs when `.workoutRoute` is tracked. A workout without a
+    /// route, a failed query or one still running when the budget runs out is left out
+    /// of the result, so that workout is sent with `route: null` and the round goes on.
+    /// The workout cursor advances either way, so such a route is not re-sent later.
+    private func fetchWorkoutRoutes(
+        for samples: [HKSample],
+        completion: @escaping ([UUID: [CLLocation]]) -> Void
+    ) {
+        let routeType = HKSeriesType.workoutRoute()
+        let workouts = samples.compactMap { $0 as? HKWorkout }
+        guard !workouts.isEmpty, tracksWorkoutRoutes else {
+            completion([:])
+            return
+        }
+
+        // In the background leave room for the upload (it needs >= 5 s, see processNextRound).
+        var budget = Self.workoutRouteFetchBudget
+        if let remaining = backgroundTimeRemainingIfInBackground() {
+            budget = max(1, min(budget, remaining - 8))
+        }
+
+        let lock = NSLock()
+        var routes: [UUID: [CLLocation]] = [:]
+        var queries: [HKQuery] = []
+        var pending = workouts.count
+        var finished = false
+
+        let finish: () -> Void = { [weak self] in
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            let result = routes
+            let stillRunning = queries
+            let missing = pending
+            lock.unlock()
+            if missing > 0 {
+                for query in stillRunning { self?.healthStore.stop(query) }
+                self?.logMessage("route: \(missing) of \(workouts.count) workouts not read within \(Int(budget))s, sent without route")
+            }
+            completion(result)
+        }
+        let register: (HKQuery) -> Bool = { query in
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return false }
+            queries.append(query)
+            return true
+        }
+        let workoutDone: (UUID, [CLLocation]) -> Void = { id, locations in
+            lock.lock()
+            if !finished && !locations.isEmpty { routes[id] = locations }
+            pending -= 1
+            let allDone = pending == 0
+            lock.unlock()
+            if allDone { finish() }
+        }
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + budget, execute: finish)
+
+        for workout in workouts {
+            let routeQuery = HKSampleQuery(
+                sampleType: routeType,
+                predicate: HKQuery.predicateForObjects(from: workout),
+                limit: HKObjectQueryNoLimit,
+                sortDescriptors: nil
+            ) { [weak self] _, results, error in
+                let workoutRoutes = (results as? [HKWorkoutRoute]) ?? []
+                guard let self = self, error == nil, !workoutRoutes.isEmpty else {
+                    workoutDone(workout.uuid, [])
+                    return
+                }
+                self.readLocations(of: workoutRoutes, register: register) { locations in
+                    workoutDone(workout.uuid, locations)
+                }
+            }
+            if register(routeQuery) { healthStore.execute(routeQuery) }
+        }
+    }
+
+    /// Streams the locations of each route (HealthKit delivers them in batches) and
+    /// concatenates them. A failed route contributes nothing.
+    private func readLocations(
+        of routes: [HKWorkoutRoute],
+        register: @escaping (HKQuery) -> Bool,
+        completion: @escaping ([CLLocation]) -> Void
+    ) {
+        let lock = NSLock()
+        var locations: [CLLocation] = []
+        var remaining = routes.count
+
+        for route in routes {
+            var routeLocations: [CLLocation] = []
+            let query = HKWorkoutRouteQuery(route: route) { _, batch, done, error in
+                if error == nil, let batch = batch { routeLocations.append(contentsOf: batch) }
+                guard done || error != nil else { return }
+                lock.lock()
+                if error == nil { locations.append(contentsOf: routeLocations) }
+                remaining -= 1
+                let allDone = remaining == 0
+                let result = locations
+                lock.unlock()
+                if allDone { completion(result) }
+            }
+            if register(query) { healthStore.execute(query) }
+        }
+    }
+
     // MARK: - Fetch all types in a round (no network, accumulates results)
     
     private func fetchTypesInRound(
@@ -1374,10 +1835,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         let type = types[index]
+        let typeLimit = roundChunkLimit(for: type, perTypeLimit: chunkLimit)
         
         if fullExport {
             let cursor = rrState.olderThanCursors[type.identifier]
-            fetchOneChunkNewestFirst(type: type, olderThan: cursor, chunkLimit: chunkLimit, generation: rrState.generation) {
+            fetchOneChunkNewestFirst(type: type, olderThan: cursor, chunkLimit: typeLimit, generation: rrState.generation) {
                 [weak self] success, samples, nextOlderThan, isDone in
                 guard let self = self else { completion(false, accumulated); return }
                 if !success { completion(false, accumulated); return }
@@ -1394,7 +1856,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         } else {
             let anchor = rrState.anchorCursors[type.identifier]
-            fetchOneChunkIncremental(type: type, anchor: anchor, chunkLimit: chunkLimit, generation: rrState.generation) {
+            fetchOneChunkIncremental(type: type, anchor: anchor, chunkLimit: typeLimit, generation: rrState.generation) {
                 [weak self] success, samples, newAnchor, anchorData, isDone in
                 guard let self = self else { completion(false, accumulated); return }
                 if !success { completion(false, accumulated); return }
@@ -1424,29 +1886,53 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         let type = types[index]
-        captureCurrentAnchor(for: type) { [weak self] anchor in
+        captureCurrentAnchor(for: type) { [weak self] outcome in
             guard let self = self else { completion(false); return }
             if self.isSyncCancelled(generation: rrState.generation) {
                 completion(false)
                 return
             }
-            
-            // Without a valid anchor the type must NOT be marked complete: the next
-            // incremental sync would run an anchored query from nil and re-crawl the
-            // whole history oldest-first. Pause the sync instead - on resume the type
-            // re-sends its last chunk (deduplicated server-side) and retries capture.
-            guard let anchor = anchor,
-                  let anchorData = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) else {
-                self.logMessage("  \(self.shortTypeName(type.identifier)): anchor capture failed - leaving type incomplete, pausing sync")
+            guard self.recordAnchorCapture(outcome, for: type.identifier) else {
                 completion(false)
                 return
             }
-            
-            self.updateTypeProgress(typeIdentifier: type.identifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
             rrState.completedTypes.insert(type.identifier)
-            self.fireTypeCompletedLog(type.identifier)
-            self.logMessage("  \(self.shortTypeName(type.identifier)): complete (anchor captured)")
             self.captureAnchorsForDoneTypes(types: types, index: index + 1, rrState: rrState, completion: completion)
+        }
+    }
+
+    /// Records how a done type's anchor capture came out, and says whether the export
+    /// goes on to the next type.
+    ///
+    /// - A captured anchor completes the type with it; incremental sync continues from it.
+    /// - An unreadable type completes without one. Nothing was read from it, so once
+    ///   HealthKit allows it, incremental sync reads it from the start, which is the
+    ///   export it never had. Leaving it incomplete paused every run at this type for
+    ///   good: the initial export never finished and no new data was sent (RHISE-8003).
+    /// - Anything else leaves the type incomplete and pauses the run. A readable type
+    ///   completed without an anchor would make the next incremental sync re-crawl its
+    ///   whole history oldest-first; on resume the type re-sends its last chunk
+    ///   (deduplicated server-side) and retries the capture.
+    internal func recordAnchorCapture(_ outcome: AnchorCaptureOutcome, for typeIdentifier: String) -> Bool {
+        let name = shortTypeName(typeIdentifier)
+        switch outcome {
+        case .captured(let anchor):
+            guard let anchorData = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) else {
+                logMessage("  \(name): anchor capture failed - leaving type incomplete, pausing sync")
+                return false
+            }
+            updateTypeProgress(typeIdentifier: typeIdentifier, sentInChunk: 0, isComplete: true, anchorData: anchorData)
+            fireTypeCompletedLog(typeIdentifier)
+            logMessage("  \(name): complete (anchor captured)")
+            return true
+        case .unreadable:
+            updateTypeProgress(typeIdentifier: typeIdentifier, sentInChunk: 0, isComplete: true, anchorData: nil)
+            fireTypeCompletedLog(typeIdentifier)
+            logMessage("  \(name): complete without an anchor (HealthKit cannot read it yet)")
+            return true
+        case .retryLater:
+            logMessage("  \(name): anchor capture failed - leaving type incomplete, pausing sync")
+            return false
         }
     }
     
@@ -1476,14 +1962,20 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 if self.isSyncCancelled(generation: generation) { completion(false, [], nil, false); return }
                 
                 if let error = error {
-                    if self.isProtectedDataError(error) {
+                    switch self.readFailure(of: error) {
+                    case .retryAfterUnlock:
                         self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible - pausing sync")
                         self.pendingSyncAfterUnlock = true
                         completion(false, [], nil, false)
-                        return
+                    case .unreadable:
+                        self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
+                        completion(true, [], nil, true)
+                    case .retryLater:
+                        // Not "done": the export would mark the type complete with the rest
+                        // of its history unread. The cursor stays, the next run retries.
+                        self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - pausing sync")
+                        completion(false, [], nil, false)
                     }
-                    self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
-                    completion(true, [], nil, true)
                     return
                 }
                 
@@ -1523,14 +2015,17 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 if self.isSyncCancelled(generation: generation) { completion(false, [], nil, nil, false); return }
                 
                 if let error = error {
-                    if self.isProtectedDataError(error) {
+                    switch self.readFailure(of: error) {
+                    case .retryAfterUnlock:
                         self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible - pausing sync")
                         self.pendingSyncAfterUnlock = true
                         completion(false, [], nil, nil, false)
-                        return
+                    case .unreadable, .retryLater:
+                        // Skipping returns no anchor, so the saved one stays and the next run
+                        // reads this type again; pausing would hold back every other type.
+                        self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
+                        completion(true, [], nil, nil, true)
                     }
-                    self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
-                    completion(true, [], nil, nil, true)
                     return
                 }
                 
@@ -1562,30 +2057,35 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     // MARK: - Anchor Capture (for incremental sync after full export)
     
-    private func captureCurrentAnchor(for type: HKSampleType, completion: @escaping (HKQueryAnchor?) -> Void) {
+    private func captureCurrentAnchor(for type: HKSampleType, completion: @escaping (AnchorCaptureOutcome) -> Void) {
         logMessage("  \(shortTypeName(type.identifier)): saving anchor...")
         captureAnchorStep(type: type, anchor: nil, limit: 10000, completion: completion)
     }
     
-    private func captureAnchorStep(type: HKSampleType, anchor: HKQueryAnchor?, limit: Int, completion: @escaping (HKQueryAnchor?) -> Void) {
+    private func captureAnchorStep(type: HKSampleType, anchor: HKQueryAnchor?, limit: Int, completion: @escaping (AnchorCaptureOutcome) -> Void) {
         let syncPredicate: NSPredicate? = {
             guard let start = syncStartDate() else { return nil }
             return HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
         }()
         let query = HKAnchoredObjectQuery(type: type, predicate: syncPredicate, anchor: anchor, limit: limit) {
             [weak self] _, samples, deletedObjects, newAnchor, error in
-            guard let self = self else { completion(nil); return }
+            guard let self = self else { completion(.retryLater); return }
             
             if let error = error {
-                // A failed step must not return a stale/nil anchor - the caller would
-                // persist it and the next incremental sync would re-crawl history.
-                if self.isProtectedDataError(error) {
+                // A failed step never returns a partial anchor: the caller would keep it
+                // and the next incremental sync would miss what lies past it.
+                switch self.readFailure(of: error) {
+                case .retryAfterUnlock:
                     self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible during anchor capture - will retry after unlock")
                     self.pendingSyncAfterUnlock = true
-                } else {
+                    completion(.retryLater)
+                case .unreadable:
                     self.logMessage("\(self.shortTypeName(type.identifier)): anchor capture failed - \(error.localizedDescription)")
+                    completion(.unreadable)
+                case .retryLater:
+                    self.logMessage("\(self.shortTypeName(type.identifier)): anchor capture failed - \(error.localizedDescription)")
+                    completion(.retryLater)
                 }
-                completion(nil)
                 return
             }
             
@@ -1594,8 +2094,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             let count = (samples?.count ?? 0) + (deletedObjects?.count ?? 0)
             if count >= limit {
                 self.captureAnchorStep(type: type, anchor: newAnchor, limit: limit, completion: completion)
+            } else if let newAnchor = newAnchor {
+                completion(.captured(newAnchor))
             } else {
-                completion(newAnchor)
+                completion(.retryLater)
             }
         }
         healthStore.execute(query)
@@ -2066,7 +2568,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                         return
                     }
                     
-                    self.syncAll(fullExport: false) {
+                    self.syncAll(fullExport: false, trigger: .unlock) {
                         self.logMessage("Deferred sync after unlock completed")
                     }
                 }
@@ -2126,7 +2628,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             self.logMessage("App returned to foreground - resuming sync...")
-            self.syncAll(fullExport: false) {
+            self.syncAll(fullExport: false, trigger: .foreground) {
                 self.logMessage("Foreground resume sync completed")
             }
         }
@@ -2156,13 +2658,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
             
             self.logMessage("Resuming sync after network restored...")
-            self.syncAll(fullExport: false) {
+            self.syncAll(fullExport: false, trigger: .network) {
                 self.logMessage("Network resume sync completed")
             }
         }
     }
     
-    // MARK: - Protected Data Error Detection
+    // MARK: - HealthKit Read Failures
     
     internal func isProtectedDataError(_ error: Error) -> Bool {
         let nsError = error as NSError
@@ -2172,6 +2674,38 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let msg = error.localizedDescription.lowercased()
         return msg.contains("protected health data") || msg.contains("inaccessible")
     }
+
+    /// What a failed HealthKit read means for a sync. Every read decides through this
+    /// one function: the full-export crawl, the incremental crawl, the anchor capture
+    /// after an export and the recent-window replay.
+    internal func readFailure(of error: Error) -> HealthKitReadFailure {
+        if isProtectedDataError(error) {
+            return .retryAfterUnlock
+        }
+        let nsError = error as NSError
+        if nsError.domain == HKErrorDomain && Self.unreadableTypeErrorCodes.contains(nsError.code) {
+            return .unreadable
+        }
+        return .retryLater
+    }
+
+    /// HealthKit errors that no retry fixes: authorization the user has not given (or
+    /// was never asked for), HealthKit unavailable or restricted on this device, a guest
+    /// user, or a query HealthKit rejects as invalid.
+    private static let unreadableTypeErrorCodes: Set<Int> = {
+        var codes: Set<Int> = [
+            HKError.Code.errorHealthDataUnavailable.rawValue,
+            HKError.Code.errorHealthDataRestricted.rawValue,
+            HKError.Code.errorInvalidArgument.rawValue,
+            HKError.Code.errorAuthorizationDenied.rawValue,
+            HKError.Code.errorAuthorizationNotDetermined.rawValue,
+            HKError.Code.errorRequiredAuthorizationDenied.rawValue,
+        ]
+        if #available(iOS 18.0, *) {
+            codes.insert(HKError.Code.errorNotPermissibleForGuestUserMode.rawValue)
+        }
+        return codes
+    }()
     
     // MARK: - Helpers
     
