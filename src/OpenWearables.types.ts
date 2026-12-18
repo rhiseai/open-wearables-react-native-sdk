@@ -195,6 +195,44 @@ export type StoredCredentials = {
   provider: string | null;
 };
 
+/**
+ * What one sync run of the native iOS SDK did. Counts, type names and codes only,
+ * never a sample value.
+ */
+export type SyncRunSummary = {
+  /** What started the run, e.g. `sync_now`, `healthkit_observer`, `bg_app_refresh`. */
+  trigger: string | null;
+  /** ISO8601. */
+  startedAt: string;
+  /** ISO8601, or null for a run that has not ended. */
+  endedAt: string | null;
+  /** How the run ended, e.g. `completed`, `device_locked`, `read_failed`, `upload_failed`. */
+  outcome: string | null;
+  /** The type whose HealthKit read has not come back. */
+  readingType: string | null;
+  uploading: boolean;
+  typesTotal: number;
+  readsDone: number;
+  readErrors: number;
+  /** `domain#code`. */
+  lastReadError: string | null;
+  lastReadErrorType: string | null;
+  samplesRead: number;
+  samplesSent: number;
+  lastHttpStatus: number | null;
+  /** `domain#code` of the last upload that got no HTTP response. */
+  lastUploadError: string | null;
+};
+
+/** The last sync that never became a run, and why. */
+export type SyncSkipSummary = {
+  trigger: string | null;
+  /** `busy`, `no_types`, `not_signed_in`, `paused` or `healthkit_unavailable`. */
+  reason: string;
+  /** ISO8601. */
+  at: string;
+};
+
 export type SyncStatus = {
   hasResumableSession: boolean;
   sentCount: number;
@@ -222,4 +260,12 @@ export type SyncStatus = {
   hasPermanentFailure?: boolean;
   /** Terminal HTTP status on iOS, null when no permanent failure exists. */
   permanentFailureStatusCode?: number | null;
+  /** iOS only: the run going on now. */
+  currentRun?: SyncRunSummary | null;
+  /** iOS only: the last run that ended. */
+  lastRun?: SyncRunSummary | null;
+  /** iOS only: a run cut off with its process, with the type it was reading. */
+  unfinishedRun?: SyncRunSummary | null;
+  /** iOS only: the last sync that never became a run. */
+  lastSkip?: SyncSkipSummary | null;
 };
