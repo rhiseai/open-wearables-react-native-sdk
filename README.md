@@ -10,7 +10,7 @@ It is a wrapper for the native iOS and Android SDKs to allow React Native apps t
 | Platform | Status                                                                        |
 | -------- | ----------------------------------------------------------------------------- |
 | iOS      | Implemented (bundled Rhise native SDK, requires iOS 15.1+)                    |
-| Android  | Implemented (upstream Android SDK `v0.13.3`, built by JitPack)                 |
+| Android  | Implemented (upstream Android SDK `v0.14.0`, built by JitPack)                 |
 
 ## Migration from 0.2.0–0.2.2
 
@@ -109,11 +109,11 @@ or CocoaPods source is required.
 ### Android
 
 The Android module depends on the upstream Android SDK, which is not on Maven Central. JitPack
-builds it from the upstream `v0.13.3` tag, and the module declares the JitPack repository itself:
+builds it from the upstream `v0.14.0` tag, and the module declares the JitPack repository itself:
 
 ```
 maven { url "https://www.jitpack.io" }
-implementation("com.github.the-momentum.open_wearables_android_sdk:sdk:v0.13.3")
+implementation("com.github.the-momentum.open_wearables_android_sdk:sdk:v0.14.0")
 ```
 
 An app whose Gradle settings refuse project repositories must add the JitPack repository there.
@@ -450,7 +450,7 @@ Returns the current sync status. Synchronous — no `await` needed.
 While `initialExportDone === false`, the historical backfill has not finished — prompt the user
 to keep the app open so the export can complete.
 
-The upload and outbox counters are optional because Android SDK `0.13.3` does not expose equivalent
+The upload and outbox counters are optional because Android SDK `0.14.0` does not expose equivalent
 diagnostics. `sentCount` remains the cross-platform health-sample progress counter; on iOS,
 `uploadedRecords` counts serialized payload entries instead and can therefore differ.
 

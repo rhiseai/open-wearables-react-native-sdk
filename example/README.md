@@ -72,7 +72,7 @@ Prerequisite: the Expo native project must already be generated.
 npx expo prebuild
 ```
 
-The module resolves the Android SDK (`v0.13.3`) from JitPack, so no extra setup is needed. To test
+The module resolves the Android SDK (`v0.14.0`) from JitPack, so no extra setup is needed. To test
 a local build of the Android SDK instead, publish it with `./gradlew publishToMavenLocal` from that
 repository, add `mavenLocal()` first under `allprojects` → `repositories` in
 `example/android/build.gradle`, and point the dependency in `../android/build.gradle` at the

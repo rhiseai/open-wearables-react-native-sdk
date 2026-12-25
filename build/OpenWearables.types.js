@@ -51,6 +51,23 @@ var HealthDataType;
     HealthDataType["CervicalMucusQuality"] = "cervicalMucusQuality";
     HealthDataType["OvulationTestResult"] = "ovulationTestResult";
     HealthDataType["SexualActivity"] = "sexualActivity";
+    /** Health Connect only: a whole period as one record. */
+    HealthDataType["MenstrualPeriod"] = "menstrualPeriod";
+    HealthDataType["IntermenstrualBleeding"] = "intermenstrualBleeding";
+    // HealthKit only from here on.
+    HealthDataType["InfrequentMenstrualCycles"] = "infrequentMenstrualCycles";
+    HealthDataType["IrregularMenstrualCycles"] = "irregularMenstrualCycles";
+    HealthDataType["PersistentIntermenstrualBleeding"] = "persistentIntermenstrualBleeding";
+    HealthDataType["ProlongedMenstrualPeriods"] = "prolongedMenstrualPeriods";
+    HealthDataType["ProgesteroneTestResult"] = "progesteroneTestResult";
+    HealthDataType["Contraceptive"] = "contraceptive";
+    HealthDataType["Pregnancy"] = "pregnancy";
+    HealthDataType["PregnancyTestResult"] = "pregnancyTestResult";
+    HealthDataType["Lactation"] = "lactation";
+    HealthDataType["BleedingDuringPregnancy"] = "bleedingDuringPregnancy";
+    HealthDataType["BleedingAfterPregnancy"] = "bleedingAfterPregnancy";
+    HealthDataType["MenopausalState"] = "menopausalState";
+    HealthDataType["BleedingAfterMenopause"] = "bleedingAfterMenopause";
     // Nutrition
     HealthDataType["DietaryEnergyConsumed"] = "dietaryEnergyConsumed";
     HealthDataType["DietaryCarbohydrates"] = "dietaryCarbohydrates";
