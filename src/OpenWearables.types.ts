@@ -66,6 +66,23 @@ export enum HealthDataType {
   CervicalMucusQuality = "cervicalMucusQuality",
   OvulationTestResult = "ovulationTestResult",
   SexualActivity = "sexualActivity",
+  /** Health Connect only: a whole period as one record. */
+  MenstrualPeriod = "menstrualPeriod",
+  IntermenstrualBleeding = "intermenstrualBleeding",
+  // HealthKit only from here on.
+  InfrequentMenstrualCycles = "infrequentMenstrualCycles",
+  IrregularMenstrualCycles = "irregularMenstrualCycles",
+  PersistentIntermenstrualBleeding = "persistentIntermenstrualBleeding",
+  ProlongedMenstrualPeriods = "prolongedMenstrualPeriods",
+  ProgesteroneTestResult = "progesteroneTestResult",
+  Contraceptive = "contraceptive",
+  Pregnancy = "pregnancy",
+  PregnancyTestResult = "pregnancyTestResult",
+  Lactation = "lactation",
+  BleedingDuringPregnancy = "bleedingDuringPregnancy",
+  BleedingAfterPregnancy = "bleedingAfterPregnancy",
+  MenopausalState = "menopausalState",
+  BleedingAfterMenopause = "bleedingAfterMenopause",
 
   // Nutrition
   DietaryEnergyConsumed = "dietaryEnergyConsumed",

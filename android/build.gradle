@@ -24,7 +24,7 @@ repositories {
 }
 
 dependencies {
-    // Not on Maven Central; JitPack builds the upstream v0.13.3 tag, and its `data`
+    // Not on Maven Central; JitPack builds the upstream v0.14.0 tag, and its `data`
     // artifact carries the Samsung Health Data SDK.
-    implementation("com.github.the-momentum.open_wearables_android_sdk:sdk:v0.13.3")
+    implementation("com.github.the-momentum.open_wearables_android_sdk:sdk:v0.14.0")
 }
